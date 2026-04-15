@@ -3,80 +3,76 @@
 MCP Browser tool e2e tests.
 
 Tests browser_find and browser_read tools against test_content/.
-By default connects via the llama-server CORS proxy (true e2e).
-Use --no-proxy to connect directly (no llama-server required, skips vision tests).
+All traffic routes through the llama-server CORS proxy (true e2e).
 
 Test cases:
+  tool_listing     — browser_find and browser_read appear in tools/list
   browser_find     — all/text/image/glob filters, show_problems (excluded files)
-  browser_read     — text (identity.txt), PDF (peter_fourth.pdf)
-  browser_read     — medium image peter_second.jpg → vision: "Peter The Second"
-  browser_read     — large image peter_third.jpg (>1280px, resized) → vision: "Peter The Third"
-  show_problems    — garbage.mp4 and garbage.zip must appear as excluded
-  path traversal   — ../../etc/passwd must be rejected
+  excluded_files   — garbage.mp4 and garbage.zip must appear as excluded
+  read_text        — identity.txt → text + LLM confirms "Peter The Great"
+  read_pdf         — peter_fourth.pdf → extracted text "Peter The Fourth"
+  read_medium_image — peter_second.jpg (600×400) → image block + LLM vision
+  read_large_image  — peter_third.jpg (2000×1400, resized to 1280px) + LLM vision
+  traversal_guard  — ../../etc/passwd must be rejected
 
 Usage:
-    .venv/bin/python test_script/test_mcp.py [--mcp-port PORT] [--base-dir DIR]
-                                             [--llama-url URL] [--no-proxy]
+    .venv/bin/python -m test_script.test_mcp [--env ENV] [--llama-url URL] [pattern]
+
+  pattern  glob matched against test names (default: * — run all)
+           e.g. "read_*" runs only read_text, read_pdf, read_*_image
 """
 import argparse
 import base64
+import fnmatch
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
 
 import httpx
+import yaml
 
 ROOT        = Path(__file__).parent.parent
-VENV_PYTHON = ROOT / ".venv/bin/python"
-SRC_DIR     = ROOT / "src"
 CONTENT_DIR = ROOT / "test_content"
 RUN_DIR     = ROOT / "run"
 MCP_LOG     = RUN_DIR / "mcp.log"
 TOKEN_FILE  = ROOT / "mcp_token.txt"
+MCP_PID     = RUN_DIR / "mcp.pid"
+
+from . import mcp as _mcp
+from . import llamacpp as _llamacpp
+from . import generate as _generate
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--mcp-port", type=int, default=9091,
-                    help="Port to run the MCP server on (default: 9091)")
-parser.add_argument("--base-dir", default=str(CONTENT_DIR),
-                    help="base_dir to pass to dkv.mcp (default: test_content/)")
-parser.add_argument("--token-file", default=str(TOKEN_FILE))
-parser.add_argument("--llama-url", default="http://127.0.0.1:8080")
-parser.add_argument("--no-proxy", action="store_true",
-                    help="Connect directly to the MCP server (skips vision tests)")
+parser.add_argument("--env", default=str(ROOT / "env.yaml"), metavar="FILE",
+                    help="Path to env.yaml (default: env.yaml)")
+parser.add_argument("--llama-url", default=None,
+                    help="Override llama-server URL (default: from env.yaml)")
+parser.add_argument("pattern", nargs="?", default="*",
+                    help="Glob filter for test names (default: * — run all)")
 args = parser.parse_args()
 
-MCP_PORT   = args.mcp_port
-BASE_DIR   = args.base_dir
-TOKEN_FILE = Path(args.token_file)
-MCP_URL    = f"http://127.0.0.1:{MCP_PORT}/mcp"
-LLAMA_URL  = args.llama_url
-USE_PROXY  = not args.no_proxy
+ENV_FILE = args.env
+
+# Load env
+env_cfg  = yaml.safe_load(Path(ENV_FILE).read_text())
+srv      = env_cfg.get("server", {})
+mcp_cfg  = env_cfg.get("mcp", {})
+
+MCP_PORT  = int(mcp_cfg.get("port", 9090))
+LLAMA_URL = args.llama_url or f"http://127.0.0.1:{srv.get('port', 8080)}"
+MCP_URL   = f"http://127.0.0.1:{MCP_PORT}/mcp"
 
 # ---------------------------------------------------------------------------
 # Fixture generation
 # ---------------------------------------------------------------------------
 
 def ensure_test_content():
-    """Generate binary fixtures if any are missing."""
-    needed = ["peter_second.jpg", "peter_third.jpg", "peter_fourth.pdf",
-              "garbage.mp4", "garbage.zip"]
-    if all((CONTENT_DIR / f).exists() for f in needed):
-        return
-    print("Generating test fixtures...")
-    result = subprocess.run(
-        [str(VENV_PYTHON), str(CONTENT_DIR / "generate.py")],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        sys.exit(f"ERROR: fixture generation failed:\n{result.stderr}")
-    print(result.stdout.strip())
+    _generate.generate_all()
 
 # ---------------------------------------------------------------------------
 # HTTP helpers
@@ -124,17 +120,13 @@ def mcp_post(body: dict, session_id: str | None = None) -> tuple[dict, dict]:
     if session_id:
         headers["Mcp-Session-Id"] = session_id
 
-    if USE_PROXY:
-        r = httpx.post(
-            f"{LLAMA_URL}/cors-proxy",
-            params={"url": MCP_URL},
-            headers=headers,
-            content=json.dumps(body),
-            timeout=30,
-        )
-    else:
-        r = httpx.post(MCP_URL, headers=headers, content=json.dumps(body), timeout=30)
-
+    r = httpx.post(
+        f"{LLAMA_URL}/cors-proxy",
+        params={"url": MCP_URL},
+        headers=headers,
+        content=json.dumps(body),
+        timeout=30,
+    )
     return _parse_response(r)
 
 
@@ -162,12 +154,13 @@ class McpSession:
         }
         _, headers = mcp_post(body)
         self.session_id = headers.get("mcp-session-id")
+        # noinspection PyBroadException
         try:
             mcp_post(
                 {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
                 self.session_id,
             )
-        except Exception:
+        except Exception:  # fire-and-forget notification; server may not reply
             pass
 
     def list_tools(self) -> list[dict]:
@@ -258,8 +251,6 @@ def test_tool_listing(session: McpSession) -> None:
 
 
 def test_browser_find(session: McpSession) -> None:
-    base = Path(BASE_DIR)
-
     print("  browser_find (all)...")
     content = session.call_tool("browser_find", {})
     assert_text_contains(content, "|", "browser_find all: expected table")
@@ -297,12 +288,11 @@ def test_read_text(session: McpSession) -> None:
     assert "Peter The Great" in t, f"unexpected content: {t!r}"
     print(f"    content: {t.strip()!r}")
 
-    if USE_PROXY:
-        answer = ask_about_text(t, "What is the name? Reply with the name only.")
-        print(f"    model: {answer!r}")
-        assert "Peter" in answer and "Great" in answer, \
-            f"expected 'Peter The Great' in answer, got {answer!r}"
-        print("    identity.txt ✓")
+    answer = ask_about_text(t, "What is the name? Reply with the name only.")
+    print(f"    model: {answer!r}")
+    assert "Peter" in answer and "Great" in answer, \
+        f"expected 'Peter The Great' in answer, got {answer!r}"
+    print("    identity.txt ✓")
 
 
 def test_read_pdf(session: McpSession) -> None:
@@ -320,12 +310,11 @@ def test_read_medium_image(session: McpSession) -> None:
     img = assert_has_image(content, "peter_second.jpg")
     print(f"    mimeType={img['mimeType']}  data_len={len(img['data'])}")
 
-    if USE_PROXY:
-        answer = ask_about_image(img, "What name is written in this image? Reply with the name only.")
-        print(f"    model: {answer!r}")
-        assert "Peter" in answer and "Second" in answer, \
-            f"expected 'Peter The Second', got {answer!r}"
-        print("    peter_second.jpg ✓")
+    answer = ask_about_image(img, "What name is written in this image? Reply with the name only.")
+    print(f"    model: {answer!r}")
+    assert "Peter" in answer and "Second" in answer, \
+        f"expected 'Peter The Second', got {answer!r}"
+    print("    peter_second.jpg ✓")
 
 
 def test_read_large_image(session: McpSession) -> None:
@@ -333,23 +322,19 @@ def test_read_large_image(session: McpSession) -> None:
     content = session.call_tool("browser_read", {"path": "peter_third.jpg"})
     img = assert_has_image(content, "peter_third.jpg")
 
-    # Verify the image was actually resized
-    import struct
-    raw = base64.b64decode(img["data"])
-    # JPEG dimensions are in SOF0 marker — use PIL instead
-    from PIL import Image
     import io
+    from PIL import Image
+    raw     = base64.b64decode(img["data"])
     decoded = Image.open(io.BytesIO(raw))
-    w, h = decoded.size
+    w, h    = decoded.size
     print(f"    returned size: {w}×{h}  (original 2000×1400)")
     assert max(w, h) <= 1280, f"image was not resized: {w}×{h}"
 
-    if USE_PROXY:
-        answer = ask_about_image(img, "What name is written in this image? Reply with the name only.")
-        print(f"    model: {answer!r}")
-        assert "Peter" in answer and "Third" in answer, \
-            f"expected 'Peter The Third', got {answer!r}"
-        print("    peter_third.jpg ✓")
+    answer = ask_about_image(img, "What name is written in this image? Reply with the name only.")
+    print(f"    model: {answer!r}")
+    assert "Peter" in answer and "Third" in answer, \
+        f"expected 'Peter The Third', got {answer!r}"
+    print("    peter_third.jpg ✓")
 
 
 def test_traversal_guard(session: McpSession) -> None:
@@ -359,16 +344,30 @@ def test_traversal_guard(session: McpSession) -> None:
     print("    rejected correctly")
 
 
-def run_all_tests(session: McpSession) -> None:
-    test_tool_listing(session)
-    test_browser_find(session)
-    test_excluded_files(session)
-    test_read_text(session)
-    test_read_pdf(session)
-    test_read_medium_image(session)
-    test_read_large_image(session)
-    test_traversal_guard(session)
-    print("\n  All assertions passed.")
+# ---------------------------------------------------------------------------
+# Test registry and runner
+# ---------------------------------------------------------------------------
+
+TESTS: list[tuple[str, object]] = [
+    ("tool_listing",      test_tool_listing),
+    ("browser_find",      test_browser_find),
+    ("excluded_files",    test_excluded_files),
+    ("read_text",         test_read_text),
+    ("read_pdf",          test_read_pdf),
+    ("read_medium_image", test_read_medium_image),
+    ("read_large_image",  test_read_large_image),
+    ("traversal_guard",   test_traversal_guard),
+]
+
+
+def run_tests(session: McpSession, pattern: str = "*") -> None:
+    selected = [(name, fn) for name, fn in TESTS if fnmatch.fnmatch(name, pattern)]
+    if not selected:
+        sys.exit(f"No tests match pattern {pattern!r}. Available: {[n for n, _ in TESTS]}")
+    for name, fn in selected:
+        fn(session)
+    n = len(selected)
+    print(f"\n  {n} test{'s' if n != 1 else ''} passed.")
 
 
 # ---------------------------------------------------------------------------
@@ -378,67 +377,25 @@ def run_all_tests(session: McpSession) -> None:
 def main() -> None:
     RUN_DIR.mkdir(exist_ok=True)
 
-    # ── Generate fixtures if needed ──────────────────────────────────────────
     ensure_test_content()
 
-    # ── Check llama-server (proxy mode) ──────────────────────────────────────
-    if USE_PROXY:
-        print(f"Checking llama-server at {LLAMA_URL}...")
-        if not wait_for_http(f"{LLAMA_URL}/health", timeout=5):
-            sys.exit(
-                f"ERROR: llama-server not reachable at {LLAMA_URL}\n"
-                "Start it first, or use --no-proxy to skip proxy + vision tests."
-            )
-        print("  llama-server up")
-        r = httpx.post(f"{LLAMA_URL}/cors-proxy?url=http://127.0.0.1:1/",
-                       timeout=3, content="{}", headers={"Content-Type": "application/json"})
-        if r.status_code == 404:
-            sys.exit("ERROR: /cors-proxy not found — restart llama-server with --webui-mcp-proxy")
-    else:
-        print("(direct mode — proxy + vision tests skipped)")
+    _llamacpp.do_status(ENV_FILE)
+    _mcp.do_start(ENV_FILE)
 
-    # ── Start MCP server ─────────────────────────────────────────────────────
-    print(f"Starting dkv.mcp on port {MCP_PORT}, base_dir={BASE_DIR}...")
-    MCP_LOG.write_text("")
-    proc = subprocess.Popen(
-        [
-            str(VENV_PYTHON), "-m", "dkv.mcp",
-            "--port", str(MCP_PORT),
-            "--log", str(MCP_LOG),
-            "--token-file", str(TOKEN_FILE),
-            "--base-dir", BASE_DIR,
-        ],
-        env={**os.environ, "PYTHONPATH": str(SRC_DIR)},
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    if not wait_for_http(MCP_URL, timeout=10):
-        proc.terminate()
-        print("Server log:")
-        print(MCP_LOG.read_text()[-800:])
-        sys.exit("ERROR: dkv.mcp did not start")
-    print("  server up")
-
-    transport = f"via {LLAMA_URL}/cors-proxy" if USE_PROXY else "direct"
-    print(f"\nMCP session ({transport})...")
+    print(f"\nMCP session (via {LLAMA_URL}/cors-proxy)...")
     try:
         session = McpSession()
         print("  initialize...")
         session.initialize()
         print(f"  session={session.session_id or '(none)'}")
         print()
-        run_all_tests(session)
+        run_tests(session, args.pattern)
     except Exception as e:
-        print(f"\nServer log tail:")
+        print("\nServer log tail:")
         print(MCP_LOG.read_text()[-800:] or "  (empty)")
         sys.exit(f"FAIL: {e}")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _mcp.do_stop()
 
     print("\nPASS")
 

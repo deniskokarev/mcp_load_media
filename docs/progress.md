@@ -411,3 +411,53 @@ always output JPEG for non-PNG formats, stripping RGBA alpha channel as needed.
 2. [ ] Consider merging `browser` → `main` if Phase 2 is considered stable
 3. [ ] Add a WebP fixture to `test_content/` and e2e test for format conversion
 4. [ ] Optionally limit context size (`-c`) when starting with Qwen3VL-8B to save VRAM
+
+---
+
+## 2026-04-13 — Test infra cleanup (`cleanup` branch)
+
+### What was done
+
+Major overhaul of `test_script/` — no changes to `src/dkv/mcp`.
+
+**Scripts renamed and restructured:**
+- `start_llamacpp.py` → `test_script/llamacpp.py` (start/stop/status subcommands)
+- `start_mcp.py` → `test_script/mcp.py` (start/stop/status subcommands)
+- `test_content/generate.py` → `test_script/generate.py`
+- `test_script/__init__.py` added — makes `test_script` a proper package (enables relative imports, satisfies PyRight)
+
+**`env.yaml` consolidated:**
+- `models.default` → `Qwen3VL-8B-Instruct-Q8_0.gguf` (single default)
+- `server.ctx_size: 16384` added
+- `mcp.doc_root: test_content` — no more ~/Downloads/doc
+
+**Single MCP instance:** Eliminated 9090/9091 split. `test_mcp.py` imports `mcp` and calls `do_start()`/`do_stop()` directly — no subprocess, no separate port.
+
+**Shared utilities in `_util.py`:**
+- `kill_tracked()` — SIGTERM + SIGKILL fallback (uvicorn holds connections during tests)
+- `build_arg_parser()` — deduplicates 11-line argparse block from both `main()` functions
+
+**Skills simplified:**
+- `start-llamacpp` → `llamacpp` (git mv), `start-mcp` → `mcp` (git mv)
+- Each skill is now just the invocation command — no lifecycle docs in skills
+- `test-mcp` skill stripped to essentials
+
+**Removed `--DANGER-disable-auth`** from all skills, scripts, and docs (README, auth.md).
+
+**generate.py:** Dropped `FONT_PATH` hardcoding; uses `ImageFont.load_default(size=)` (Pillow 10+ FreeTypeFont).
+
+**`requirements.txt`:** Added `pyyaml>=6.0.0`.
+
+### Invocation
+
+```bash
+.venv/bin/python -m test_script.llamacpp start   # start llama-server
+.venv/bin/python -m test_script.mcp start        # start MCP server
+.venv/bin/python -m test_script.test_mcp         # run e2e tests
+```
+
+### Pick up here
+
+1. [ ] Close PyCharm, run `inspect.sh` on `src/dkv/mcp` to get the Problems list, fix warnings
+2. [ ] Merge `cleanup` → `browser` when warnings are addressed
+3. [ ] Then consider merging `browser` → `main`

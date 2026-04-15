@@ -18,7 +18,8 @@ from typing import Any
 
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import FastMCP
+from pydantic import AnyHttpUrl
 
 from . import config as cfg
 from .config import build_parser
@@ -64,7 +65,8 @@ if LOG_FILE:
 # ---------------------------------------------------------------------------
 
 class _StaticVerifier:
-    async def verify_token(self, token: str) -> AccessToken | None:
+    @staticmethod
+    async def verify_token(token: str) -> AccessToken | None:
         if token != _TOKEN:
             return None
         return AccessToken(token=token, client_id="local", scopes=[], expires_at=None)
@@ -88,8 +90,8 @@ else:
     _verifier = _StaticVerifier()
     _mcp_url  = f"http://127.0.0.1:{PORT}"
     _auth_settings = AuthSettings(
-        issuer_url=_mcp_url,
-        resource_server_url=_mcp_url,
+        issuer_url=AnyHttpUrl(_mcp_url),
+        resource_server_url=AnyHttpUrl(_mcp_url),
     )
 
 # ---------------------------------------------------------------------------
@@ -241,12 +243,13 @@ def browser_find(
                 note = ""
                 if fi.category == "image":
                     from PIL import Image as PilImage
+                    # noinspection PyBroadException
                     try:
                         with PilImage.open(fi.path) as im:
                             w, h = im.size
                         if max(w, h) > MAX_SIDE:
                             note = f"↓ resized to {MAX_SIDE}px on load"
-                    except Exception:
+                    except Exception:  # PIL raises many error types for corrupted images
                         pass
                 lines.append(
                     f"| {i} | {rel} | {_type_label(fi)} | {_human_size(fi.size)} "

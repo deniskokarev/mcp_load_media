@@ -80,7 +80,7 @@ def read_image(path: Path, max_side: int) -> Image:
         scale = max_side / max(w, h)
         new_w = max(1, int(w * scale))
         new_h = max(1, int(h * scale))
-        img = img.resize((new_w, new_h), PilImage.LANCZOS)
+        img = img.resize((new_w, new_h), PilImage.Resampling.LANCZOS)
 
     # llama-server only accepts JPEG and PNG — convert everything else to JPEG.
     suffix = path.suffix.lower()

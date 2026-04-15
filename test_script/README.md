@@ -2,17 +2,22 @@
 
 Scripts for starting and testing the MCP server pipeline.
 
-| File | Purpose |
-|------|---------|
-| `start_llamacpp.py` | Start llama-server with `--jinja`, MCP proxy, and pre-seeded WebUI config |
-| `start_mcp.py` | Start the MCP server (hello or browser mode) |
-| `test_mcp.py` | End-to-end test: verifies the full tool-call pipeline |
+| File            | Purpose                                                  |
+|-----------------|----------------------------------------------------------|
+| `llamacpp.py`   | Manage llama-server (start/stop/status subcommands)      |
+| `mcp.py`        | Manage the MCP browser server (start/stop/status)        |
+| `test_mcp.py`   | End-to-end test: verifies the full tool-call pipeline    |
+| `generate.py`   | Generate synthetic test fixtures in `test_content/`      |
+| `_util.py`      | Shared helpers (process tracking, arg parser)            |
 
 ## Quick start
 
 ```bash
-# Start llama-server (uses Qwen_3_4b-Q8_0.gguf by default via env.yaml)
-LLAMA_MODEL=~/shared/models/Qwen_3_4b-Q8_0.gguf test_script/start_llamacpp.py
+# Start llama-server (uses model from env.yaml by default)
+.venv/bin/python -m test_script.llamacpp start
+
+# Start MCP browser server
+MCP_BROWSER_BASE=test_content .venv/bin/python -m test_script.mcp start
 
 # Run end-to-end test (starts/stops its own MCP server)
 .venv/bin/python test_script/test_mcp.py
@@ -21,8 +26,8 @@ LLAMA_MODEL=~/shared/models/Qwen_3_4b-Q8_0.gguf test_script/start_llamacpp.py
 Or use the slash commands:
 
 ```
-/start-llamacpp [model]
-/start-mcp [hello|browser]
+/llamacpp start|stop|status
+/mcp start|stop|status
 /test-mcp
 ```
 

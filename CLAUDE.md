@@ -4,7 +4,7 @@ MCP server that browses the local filesystem and renders images inline in the ll
 
 ## Docs
 
-- [Research](docs/research.md) — protocol internals, rendering pipeline, caveats
+- [llama.cpp interface](docs/llamacpp_interface.md) — agentic loop, image rendering pipeline, transport config
 - [Implementation strategy](docs/implementation.md) — architecture, build order, overall plan
 - [Environment](docs/environment.md) — how to start llama.cpp, model paths, model compatibility
 - [Testing strategy](docs/testing.md) — architecture diagram, quick start, what is not covered
@@ -14,8 +14,8 @@ MCP server that browses the local filesystem and renders images inline in the ll
 
 Project skills live in `.claude/skills/` and are invocable as slash commands:
 
-- `/start-llamacpp [model]` — start or restart llama-server (fuzzy model match, mmproj detection)
-- `/start-mcp [hello|browser]` — start or restart the MCP server
+- `/llamacpp start|stop|status` — manage llama-server
+- `/mcp start|stop|status` — manage the MCP server
 - `/test-mcp` — run the e2e test, restarting services if needed
 
 ## Progress log

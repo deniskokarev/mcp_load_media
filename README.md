@@ -128,15 +128,7 @@ Auth is **on by default**. On first start the server generates a UUID token and 
 Authorization: Bearer <token>
 ```
 
-`test_script/start_llamacpp.py` reads `mcp_token.txt` and injects the `Authorization` header into `run/webui_config.json` so the WebUI forwards it automatically. `test_script/test_mcp.py` does the same when running the agentic loop.
-
-To disable auth for troubleshooting (use with caution — any local process can invoke tools):
-
-```bash
-test_script/start_mcp.py hello --DANGER-disable-auth
-```
-
-Re-enable by restarting without the flag.
+`test_script/llamacpp.py` reads `mcp_token.txt` and injects the `Authorization` header into `run/webui_config.json` so the WebUI forwards it automatically. `test_script/test_mcp.py` does the same when running the agentic loop.
 
 ---
 

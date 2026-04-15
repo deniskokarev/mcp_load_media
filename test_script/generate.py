@@ -3,7 +3,7 @@
 Generate binary test fixtures for mcp_browser e2e tests.
 
 Run manually:
-    .venv/bin/python test_content/generate.py
+    .venv/bin/python -m test_script.generate
 
 Or called automatically by test_script/test_mcp.py on first run.
 Generated files are gitignored; only this script and identity.txt are committed.
@@ -19,16 +19,12 @@ import random
 import sys
 from pathlib import Path
 
-CONTENT_DIR = Path(__file__).parent
-FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+CONTENT_DIR = Path(__file__).parent.parent / "test_content"
 
 
 def _get_font(size: int):
     from PIL import ImageFont
-    try:
-        return ImageFont.truetype(FONT_PATH, size=size)
-    except OSError:
-        return ImageFont.load_default(size=size)
+    return ImageFont.load_default(size=size)
 
 
 def _draw_centered(draw, text: str, img_w: int, img_h: int, font, color=(20, 20, 20)):
@@ -105,5 +101,4 @@ def generate_all(force: bool = False):
 
 
 if __name__ == "__main__":
-    force = "--force" in sys.argv
-    generate_all(force=force)
+    generate_all(force="--force" in sys.argv)
