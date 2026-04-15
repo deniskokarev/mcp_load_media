@@ -103,23 +103,45 @@ CLI) and `kill_tracked()` (SIGTERM → SIGKILL with timeout, removes PID file).
 
 ---
 
+## Test naming convention
+
+Test names follow `{protocol}_{capability}`, where the protocol prefix encodes
+the sequence of service hops (client is implicit between each):
+
+| Prefix | Communication pattern |
+|--------|-----------------------|
+| `m_`   | client → MCP → client |
+| `ml_`  | client → MCP → client → LLM → client |
+| `lml_` | client → LLM → client → MCP → client → LLM → client |
+
+The `ctx_load` capability suffix means content is loaded into the LLM context
+and the model is asked to interpret it. The prefix alone says how it gets there.
+
+Useful glob patterns:
+- `m_*` — MCP-only tests, no LLM calls
+- `*ctx_load*` — all context-loading tests regardless of protocol
+- `lml_*` — full agentic loop tests
+
+---
+
 ## Test cases
 
 All cases run against `test_content/` via the MCP server.
 
 | Test | What it checks |
 |------|----------------|
-| `test_tool_listing` | `browser_find` and `browser_read` both appear in `tools/list` |
-| `test_browser_find` | Table output for all/text/image/name filters |
-| `test_excluded_files` | `garbage.mp4` and `garbage.zip` appear in `show_problems` output |
-| `test_read_text` | `identity.txt` → text contains "Peter The Great"; LLM confirms |
-| `test_read_pdf` | `peter_fourth.pdf` → extracted text contains "Peter The Fourth" |
-| `test_read_medium_image` | `peter_second.jpg` → image block returned; LLM reads "Peter The Second" |
-| `test_read_large_image` | `peter_third.jpg` → resized to ≤1280 px; LLM reads "Peter The Third" |
-| `test_traversal_guard` | `../../etc/passwd` → Error response (path traversal blocked) |
+| `m_tool_listing` | `browser_find` and `browser_read` both appear in `tools/list` |
+| `m_browser_find` | Table output for all/text/image/name filters |
+| `m_excluded_files` | `garbage.mp4` and `garbage.zip` appear in `show_problems` output |
+| `ml_ctx_load_text` | MCP fetches `identity.txt`; LLM reads and confirms "Peter The Great" |
+| `m_read_pdf` | `peter_fourth.pdf` → extracted text contains "Peter The Fourth" (no LLM) |
+| `ml_ctx_load_image_medium` | MCP fetches `peter_second.jpg` (600×400); LLM reads "Peter The Second" |
+| `ml_ctx_load_image_large` | MCP fetches `peter_third.jpg` resized to ≤1280 px; LLM reads "Peter The Third" |
+| `lml_ctx_load_text` | LLM given tool schemas + natural language prompt; autonomously calls `browser_find` then `browser_read`; returns "Peter The Great" |
+| `m_traversal_guard` | `../../etc/passwd` → Error response (path traversal blocked) |
 
 All tests always run the full stack including LLM assertions. Use the pattern
-argument to run a subset, e.g. `"read_*"` or `"traversal_guard"`.
+argument to run a subset, e.g. `"m_*"` or `"lml_ctx_load_text"`.
 
 ---
 
@@ -136,8 +158,9 @@ See [environment.md](environment.md) for model paths and mmproj requirements.
 **Run the tests:**
 
 ```bash
-.venv/bin/python -m test_script.test_mcp          # all tests
-.venv/bin/python -m test_script.test_mcp "read_*" # only read_* tests
+.venv/bin/python -m test_script.test_mcp              # all tests
+.venv/bin/python -m test_script.test_mcp "m_*"        # MCP-only (fast, no LLM)
+.venv/bin/python -m test_script.test_mcp "lml_*"      # agentic loop only
 ```
 
 Or via the slash command (runs all tests):
@@ -174,6 +197,27 @@ MCP session (via http://127.0.0.1:8080/cors-proxy)...
   8 tests passed.
 PASS
 ```
+
+---
+
+## Confirming tool use in the llama-server log
+
+llama-server runs with `--log-verbose`, so `run/llamacpp.log` contains full
+token-level detail including parsed tool calls. To verify the model actually
+decided to use a tool (not just that our test called it):
+
+```bash
+grep -i "tool_call\|browser_find\|browser_read" run/llamacpp.log | tail -20
+```
+
+A successful agentic loop leaves entries like:
+```
+... tool_call: {"name": "browser_find", "arguments": {}}
+... tool_call: {"name": "browser_read", "arguments": {"path": "identity.txt"}}
+```
+
+This is the ground truth that the model, not the test harness, initiated the
+tool calls.
 
 ---
 

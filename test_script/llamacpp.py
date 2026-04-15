@@ -116,6 +116,7 @@ def do_start(env_file: str = DEFAULT_ENV, remote: bool = False) -> None:
         "--jinja",
         "--webui-mcp-proxy",
         "--webui-config-file", str(WEBUI_CONFIG),
+        "--log-verbose",
         "-m", str(model),
         "--host", cfg["srv_host"],
         "--port", cfg["srv_port"],

@@ -5,21 +5,34 @@ MCP Browser tool e2e tests.
 Tests browser_find and browser_read tools against test_content/.
 All traffic routes through the llama-server CORS proxy (true e2e).
 
-Test cases:
-  tool_listing     — browser_find and browser_read appear in tools/list
-  browser_find     — all/text/image/glob filters, show_problems (excluded files)
-  excluded_files   — garbage.mp4 and garbage.zip must appear as excluded
-  read_text        — identity.txt → text + LLM confirms "Peter The Great"
-  read_pdf         — peter_fourth.pdf → extracted text "Peter The Fourth"
-  read_medium_image — peter_second.jpg (600×400) → image block + LLM vision
-  read_large_image  — peter_third.jpg (2000×1400, resized to 1280px) + LLM vision
-  traversal_guard  — ../../etc/passwd must be rejected
+## Test naming convention
+
+Tests are named {protocol}_{capability}, where the protocol prefix encodes
+the sequence of service calls made by the test harness (client implicit):
+
+  m   — MCP only            client → MCP → client
+  ml  — MCP then LLM        client → MCP → client → LLM → client
+  lml — LLM → MCP → LLM    client → LLM → client → MCP → client → LLM → client
+
+Capability suffix:
+  ctx_load_*   — content is loaded into LLM context and the model is asked
+                 to interpret it (text, image, …)
+  tool_listing — MCP tools/list schema check
+  browser_find — MCP directory listing / filtering
+  excluded_files — MCP exclusion / show_problems check
+  read_pdf     — MCP PDF text extraction (no LLM)
+  traversal_guard — MCP path security check
+
+Glob patterns on the prefix are useful for selecting test subsets:
+  "m_*"   — MCP-only tests (no LLM calls)
+  "ml_*"  — MCP fetch + LLM interprets
+  "lml_*" — full agentic loop (LLM drives tool selection)
+  "*ctx_load*" — all context-loading tests regardless of protocol
 
 Usage:
     .venv/bin/python -m test_script.test_mcp [--env ENV] [--llama-url URL] [pattern]
 
   pattern  glob matched against test names (default: * — run all)
-           e.g. "read_*" runs only read_text, read_pdf, read_*_image
 """
 import argparse
 import base64
@@ -27,6 +40,7 @@ import fnmatch
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -225,6 +239,21 @@ def ask_about_text(file_text: str, question: str) -> str:
     }])
 
 
+def mcp_tools_to_openai(tools: list[dict]) -> list[dict]:
+    """Convert MCP tools/list entries to OpenAI function-calling format."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
+            },
+        }
+        for t in tools
+    ]
+
+
 def ask_about_image(img_block: dict, question: str) -> str:
     """Pass an MCP image content block to the vision model."""
     data_uri = f"data:{img_block['mimeType']};base64,{img_block['data']}"
@@ -241,7 +270,7 @@ def ask_about_image(img_block: dict, question: str) -> str:
 # Test cases
 # ---------------------------------------------------------------------------
 
-def test_tool_listing(session: McpSession) -> None:
+def m_tool_listing(session: McpSession) -> None:
     print("  list_tools...")
     tools = session.list_tools()
     names = {t["name"] for t in tools}
@@ -250,7 +279,7 @@ def test_tool_listing(session: McpSession) -> None:
     print(f"    tools: {sorted(names)}")
 
 
-def test_browser_find(session: McpSession) -> None:
+def m_browser_find(session: McpSession) -> None:
     print("  browser_find (all)...")
     content = session.call_tool("browser_find", {})
     assert_text_contains(content, "|", "browser_find all: expected table")
@@ -271,7 +300,7 @@ def test_browser_find(session: McpSession) -> None:
     assert_text_contains(content, "identity.txt", "browser_find name=identity.txt")
 
 
-def test_excluded_files(session: McpSession) -> None:
+def m_excluded_files(session: McpSession) -> None:
     print("  browser_find (show_problems) — garbage.mp4 and garbage.zip...")
     content = session.call_tool("browser_find", {"show_problems": True})
     t = text_of(content)
@@ -281,7 +310,7 @@ def test_excluded_files(session: McpSession) -> None:
     print("    excluded files confirmed")
 
 
-def test_read_text(session: McpSession) -> None:
+def ml_ctx_load_text(session: McpSession) -> None:
     print("  browser_read identity.txt...")
     content = session.call_tool("browser_read", {"path": "identity.txt"})
     t = text_of(content)
@@ -295,7 +324,7 @@ def test_read_text(session: McpSession) -> None:
     print("    identity.txt ✓")
 
 
-def test_read_pdf(session: McpSession) -> None:
+def m_read_pdf(session: McpSession) -> None:
     print("  browser_read peter_fourth.pdf...")
     content = session.call_tool("browser_read", {"path": "peter_fourth.pdf"})
     t = text_of(content)
@@ -304,7 +333,7 @@ def test_read_pdf(session: McpSession) -> None:
     print("    peter_fourth.pdf ✓")
 
 
-def test_read_medium_image(session: McpSession) -> None:
+def ml_ctx_load_image_medium(session: McpSession) -> None:
     print("  browser_read peter_second.jpg (600×400, under MAX_IMAGE_SIDE)...")
     content = session.call_tool("browser_read", {"path": "peter_second.jpg"})
     img = assert_has_image(content, "peter_second.jpg")
@@ -317,7 +346,7 @@ def test_read_medium_image(session: McpSession) -> None:
     print("    peter_second.jpg ✓")
 
 
-def test_read_large_image(session: McpSession) -> None:
+def ml_ctx_load_image_large(session: McpSession) -> None:
     print("  browser_read peter_third.jpg (2000×1400, should be resized to 1280px)...")
     content = session.call_tool("browser_read", {"path": "peter_third.jpg"})
     img = assert_has_image(content, "peter_third.jpg")
@@ -337,7 +366,64 @@ def test_read_large_image(session: McpSession) -> None:
     print("    peter_third.jpg ✓")
 
 
-def test_traversal_guard(session: McpSession) -> None:
+def lml_ctx_load_text(session: McpSession) -> None:
+    """LLM autonomously decides which tools to call and reads identity.txt."""
+    print("  lml: LLM drives tool selection → reads identity.txt...")
+    tools_openai = mcp_tools_to_openai(session.list_tools())
+
+    messages: list[dict] = [{
+        "role": "user",
+        "content": (
+            "Use the available tools to find and read the file identity.txt, "
+            "then tell me the name written in it. Reply with the name only."
+        ),
+    }]
+
+    last_msg: dict = {}
+    for iteration in range(6):
+        r = httpx.post(
+            f"{LLAMA_URL}/v1/chat/completions",
+            json={
+                "messages": messages,
+                "tools": tools_openai,
+                "tool_choice": "auto",
+                "temperature": 0,
+                "max_tokens": 256,
+            },
+            timeout=120,
+        )
+        r.raise_for_status()
+        choice = r.json()["choices"][0]
+        last_msg = choice["message"]  # noinspection PyUnusedLocal (used after loop)
+        messages.append(last_msg)
+
+        if choice["finish_reason"] != "tool_calls":
+            break
+
+        tool_calls = last_msg.get("tool_calls", [])
+        print(f"    iteration {iteration+1}: model called {[tc['function']['name'] for tc in tool_calls]}")
+        for tc in tool_calls:
+            name = tc["function"]["name"]
+            arguments = json.loads(tc["function"]["arguments"])
+            content = session.call_tool(name, arguments)
+            # Images come back as image blocks; pass text only to the tool result
+            result_text = text_of(content) or "[image data returned]"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": result_text,
+            })
+    else:
+        raise RuntimeError("agentic loop did not terminate within 6 iterations")
+
+    final = last_msg.get("content") or ""
+    print(f"    model answered: {final!r}")
+    assert "Peter" in final and "Great" in final, \
+        f"expected 'Peter The Great' in final answer, got: {final!r}"
+    print("    lml_ctx_load_text ✓")
+
+
+def m_traversal_guard(session: McpSession) -> None:
     print("  path traversal guard...")
     content = session.call_tool("browser_read", {"path": "../../etc/passwd"})
     assert_text_contains(content, "Error", "traversal guard")
@@ -348,15 +434,16 @@ def test_traversal_guard(session: McpSession) -> None:
 # Test registry and runner
 # ---------------------------------------------------------------------------
 
-TESTS: list[tuple[str, object]] = [
-    ("tool_listing",      test_tool_listing),
-    ("browser_find",      test_browser_find),
-    ("excluded_files",    test_excluded_files),
-    ("read_text",         test_read_text),
-    ("read_pdf",          test_read_pdf),
-    ("read_medium_image", test_read_medium_image),
-    ("read_large_image",  test_read_large_image),
-    ("traversal_guard",   test_traversal_guard),
+TESTS: list[tuple[str, Callable[[McpSession], None]]] = [
+    ("m_tool_listing",          m_tool_listing),
+    ("m_browser_find",          m_browser_find),
+    ("m_excluded_files",        m_excluded_files),
+    ("ml_ctx_load_text",        ml_ctx_load_text),
+    ("m_read_pdf",              m_read_pdf),
+    ("ml_ctx_load_image_medium", ml_ctx_load_image_medium),
+    ("ml_ctx_load_image_large",  ml_ctx_load_image_large),
+    ("lml_ctx_load_text",       lml_ctx_load_text),
+    ("m_traversal_guard",       m_traversal_guard),
 ]
 
 
