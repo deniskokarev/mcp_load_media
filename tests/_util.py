@@ -1,20 +1,8 @@
-"""Shared utilities for test_script management modules."""
-import argparse
+"""Shared utilities for test management modules."""
 import os
 import signal
 import time
 from pathlib import Path
-
-DEFAULT_ENV = str(Path(__file__).parent.parent / "env.yaml")
-
-
-def build_arg_parser(description: str) -> argparse.ArgumentParser:
-    """Return a pre-configured ArgumentParser for start/stop/status scripts."""
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("action", choices=["start", "stop", "status"])
-    parser.add_argument("--env", default=DEFAULT_ENV, metavar="FILE")
-    parser.add_argument("--remote", action="store_true")
-    return parser
 
 
 def kill_tracked(pid_file: Path, label: str, timeout: float = 10.0) -> None:

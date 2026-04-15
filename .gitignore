@@ -14,3 +14,4 @@ test_content/peter_third.jpg
 test_content/peter_fourth.pdf
 test_content/garbage.mp4
 test_content/garbage.zip
+.claude/*.lock

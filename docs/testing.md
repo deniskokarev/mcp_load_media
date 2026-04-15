@@ -1,46 +1,52 @@
 # Testing Strategy
 
-The test suite exercises the full MCP→llama.cpp pipeline from the command line —
-no browser required. All traffic routes through the llama-server CORS proxy,
-mirroring exactly what the WebUI JavaScript does.
+The test suite exercises the full MCP→llama.cpp pipeline as standard Python
+`unittest` integration tests. llama-server runs as a subprocess; the MCP
+server runs in a thread within the test process.
 
 ---
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│  test_script/test_mcp.py                                     │
-│                                                              │
-│  1. generate_all()   — create test_content/ fixtures         │
-│  2. _mcp.do_start()  — spawn dkv.mcp on port from env.yaml  │
-│                                                              │
-│  3. POST /cors-proxy?url=:9090/mcp  (initialize)         ─┐ │
-│  4. POST /cors-proxy?url=:9090/mcp  (tools/list)         ─┤ │
-│  5. POST /cors-proxy?url=:9090/mcp  (tools/call …)       ─┤ │
-│  6. POST /v1/chat/completions  (LLM reads file/image)    ─┘ │
-│                                                              │
-│  7. _mcp.do_stop()   — kill dkv.mcp                         │
-└────────────────────────────────────┬─────────────────────────┘
-                                     │  all TCP to :8080
+┌──────────────────────────────────────────────────────────────────┐
+│  tests/integration.py  (unittest.TestCase)                       │
+│                                                                  │
+│  setUpClass:                                                     │
+│    1. generate_all()      — create test_content/ fixtures        │
+│    2. llamacpp.do_start() — spawn llama-server subprocess        │
+│    3. build_mcp(...)      — create FastMCP instance              │
+│    4. uvicorn.Server      — serve MCP in a daemon thread         │
+│                                                                  │
+│  per test (setUp):                                               │
+│    5. McpSession()        — fresh JSON-RPC session               │
+│    6. session.initialize()                                       │
+│                                                                  │
+│  test body:                                                      │
+│    7. POST /cors-proxy?url=:9090/mcp  (tools/list, tools/call) ─┐│
+│    8. POST /v1/chat/completions  (LLM reads file/image)        ─┘│
+│                                                                  │
+│  tearDownClass:                                                  │
+│    9. mcp_server.should_exit = True  — stop MCP thread           │
+│   10. llamacpp.do_stop()             — stop llama-server         │
+└──────────────────────────────────────────┬───────────────────────┘
+                                           │  all TCP to :8080
+                                           ▼
+                              ┌─────────────────────┐
+                              │   llama-server      │  :8080
+                              │   (vision model)    │
+                              └──────┬──────────────┘
+                                     │  /cors-proxy → TCP to :9090
                                      ▼
-                        ┌─────────────────────┐
-                        │   llama-server      │  :8080
-                        │   (vision model)    │
-                        └──────┬──────────────┘
-                               │  /cors-proxy → TCP to :9090
-                               ▼
-                        ┌─────────────────────┐
-                        │   dkv.mcp server    │  :9090
-                        │   base_dir=test_content/
-                        └─────────────────────┘
+                              ┌─────────────────────┐
+                              │   dkv.mcp (thread)  │  :9090
+                              │   base_dir=test_content/
+                              └─────────────────────┘
 ```
 
-`test_mcp.py` manages the MCP server lifetime itself — start before tests,
-stop in a `finally` block. llama-server must already be running.
-
-In `--no-proxy` mode, test_mcp.py connects directly to `:9090` and skips the
-LLM vision tests (no llama-server required).
+MCP calls go through the llama-server CORS proxy, mirroring what the WebUI
+JavaScript does. The MCP server is started in-process via `build_mcp()` (a
+factory function in `dkv.mcp`) served by uvicorn in a daemon thread.
 
 ---
 
@@ -48,29 +54,30 @@ LLM vision tests (no llama-server required).
 
 | Module | Role |
 |--------|------|
-| `test_mcp.py` | E2E test runner — owns the test lifecycle |
+| `integration.py` | `unittest.TestCase` — owns the full test lifecycle |
 | `generate.py` | Generates binary fixtures in `test_content/` |
-| `mcp.py` | MCP server manager (start/stop/status subcommands) |
-| `llamacpp.py` | llama-server manager (start/stop/status subcommands) |
+| `llamacpp.py` | llama-server subprocess manager (start/stop/status CLI) |
 | `_util.py` | Shared: PID file management, argparse factory |
-| `__init__.py` | Makes `test_script` an importable package |
+| `__init__.py` | Makes `tests` an importable package |
 
-### `test_mcp.py`
+### `integration.py`
 
-Entry point for the test suite. Reads config from `env.yaml` (MCP port, llama
-URL). Calls `generate.generate_all()` on startup, then calls `_mcp.do_start()`
-to launch a fresh MCP instance pointed at `test_content/`. Runs all test
-functions, then calls `_mcp.do_stop()` in a `finally` block.
+Standard `unittest.TestCase`. `setUpClass` generates fixtures, starts
+llama-server, and starts the MCP server in a uvicorn thread via `build_mcp()`.
+Each test gets a fresh `McpSession` in `setUp`. `tearDownClass` stops the MCP
+thread and llama-server.
 
-MCP calls go through `McpSession`, a thin JSON-RPC wrapper that posts to
-`/cors-proxy?url=:9090/mcp` (or directly to `:9090` in `--no-proxy` mode).
-LLM calls go directly to `/v1/chat/completions`.
+MCP calls route through `McpSession`, which POSTs to
+`/cors-proxy?url=:9090/mcp`. LLM calls go directly to `/v1/chat/completions`.
+
+Auth is disabled (`auth_disabled=True`) for the in-process MCP instance —
+tests don't cover auth. No token file is needed.
 
 ### `generate.py`
 
 Creates binary test fixtures that would be impractical to commit (large images,
-PDFs, random binary blobs). Called automatically by `test_mcp.py` if any fixture
-is missing; can also be run manually with `--force` to regenerate everything.
+PDFs, random binary blobs). Called automatically by `setUpClass`; can also be
+run manually with `--force` to regenerate everything.
 
 Produces `test_content/`:
 - `peter_second.jpg` — 600×400 JPEG (under `MAX_IMAGE_SIDE`), text "Peter The Second"
@@ -81,20 +88,12 @@ Produces `test_content/`:
 `identity.txt` (text "Peter The Great") is committed to the repo; the rest are
 gitignored.
 
-### `mcp.py`
-
-Manages `dkv.mcp` as a background process. Config comes from `env.yaml` (`mcp.port`,
-`mcp.doc_root`). Writes PID to `run/mcp.pid`, appends logs to `run/mcp.log`.
-
-`do_start()` kills any tracked instance first, then spawns a fresh one and waits
-up to 20 s for the `/mcp` endpoint to return HTTP 200 or 401.
-
 ### `llamacpp.py`
 
 Manages llama-server as a background process. Config comes from `env.yaml`
-(`server.port`, `server.model`, `server.mmproj`). Writes PID to `run/llamacpp.pid`,
-logs to `run/llamacpp.log`. On start, writes `run/webui_config.json` with the MCP
-server URL and bearer token so the WebUI picks them up automatically.
+(`server.port`, `server.model`, `server.mmproj`). Writes PID to
+`run/llamacpp.pid`, logs to `run/llamacpp.log`. On start, writes
+`run/webui_config.json` with the MCP server URL so the WebUI picks it up.
 
 ### `_util.py`
 
@@ -105,8 +104,8 @@ CLI) and `kill_tracked()` (SIGTERM → SIGKILL with timeout, removes PID file).
 
 ## Test naming convention
 
-Test names follow `{protocol}_{capability}`, where the protocol prefix encodes
-the sequence of service hops (client is implicit between each):
+Test methods follow `test_{protocol}_{capability}`, where the protocol prefix
+encodes the sequence of service hops (client is implicit between each):
 
 | Prefix | Communication pattern |
 |--------|-----------------------|
@@ -115,33 +114,25 @@ the sequence of service hops (client is implicit between each):
 | `lml_` | client → LLM → client → MCP → client → LLM → client |
 
 The `ctx_load` capability suffix means content is loaded into the LLM context
-and the model is asked to interpret it. The prefix alone says how it gets there.
-
-Useful glob patterns:
-- `m_*` — MCP-only tests, no LLM calls
-- `*ctx_load*` — all context-loading tests regardless of protocol
-- `lml_*` — full agentic loop tests
+and the model is asked to interpret it.
 
 ---
 
 ## Test cases
 
-All cases run against `test_content/` via the MCP server.
+All cases run against `test_content/` via the in-thread MCP server.
 
 | Test | What it checks |
 |------|----------------|
-| `m_tool_listing` | `browser_find` and `browser_read` both appear in `tools/list` |
-| `m_browser_find` | Table output for all/text/image/name filters |
-| `m_excluded_files` | `garbage.mp4` and `garbage.zip` appear in `show_problems` output |
-| `ml_ctx_load_text` | MCP fetches `identity.txt`; LLM reads and confirms "Peter The Great" |
-| `m_read_pdf` | `peter_fourth.pdf` → extracted text contains "Peter The Fourth" (no LLM) |
-| `ml_ctx_load_image_medium` | MCP fetches `peter_second.jpg` (600×400); LLM reads "Peter The Second" |
-| `ml_ctx_load_image_large` | MCP fetches `peter_third.jpg` resized to ≤1280 px; LLM reads "Peter The Third" |
-| `lml_ctx_load_text` | LLM given tool schemas + natural language prompt; autonomously calls `browser_find` then `browser_read`; returns "Peter The Great" |
-| `m_traversal_guard` | `../../etc/passwd` → Error response (path traversal blocked) |
-
-All tests always run the full stack including LLM assertions. Use the pattern
-argument to run a subset, e.g. `"m_*"` or `"lml_ctx_load_text"`.
+| `test_m_tool_listing` | `browser_find` and `browser_read` both appear in `tools/list` |
+| `test_m_browser_find` | Table output for all/text/image/name filters |
+| `test_m_excluded_files` | `garbage.mp4` and `garbage.zip` appear in `show_problems` output |
+| `test_m_read_pdf` | `peter_fourth.pdf` → extracted text contains "Peter The Fourth" |
+| `test_m_traversal_guard` | `../../etc/passwd` → Error response (path traversal blocked) |
+| `test_ml_ctx_load_text` | MCP fetches `identity.txt`; LLM confirms "Peter The Great" |
+| `test_ml_ctx_load_image_medium` | MCP fetches `peter_second.jpg` (600×400); LLM reads "Peter The Second" |
+| `test_ml_ctx_load_image_large` | MCP fetches `peter_third.jpg` resized to ≤1280 px; LLM reads "Peter The Third" |
+| `test_lml_ctx_load_text` | LLM given tool schemas; autonomously calls `browser_find` then `browser_read`; returns "Peter The Great" |
 
 ---
 
@@ -150,7 +141,7 @@ argument to run a subset, e.g. `"m_*"` or `"lml_ctx_load_text"`.
 **One-time setup** — start llama-server (leave it running between test runs):
 
 ```bash
-.venv/bin/python -m test_script.llamacpp start
+.venv/bin/python -m tests.llamacpp start
 ```
 
 See [environment.md](environment.md) for model paths and mmproj requirements.
@@ -158,12 +149,11 @@ See [environment.md](environment.md) for model paths and mmproj requirements.
 **Run the tests:**
 
 ```bash
-.venv/bin/python -m test_script.test_mcp              # all tests
-.venv/bin/python -m test_script.test_mcp "m_*"        # MCP-only (fast, no LLM)
-.venv/bin/python -m test_script.test_mcp "lml_*"      # agentic loop only
+PYTHONPATH=src .venv/bin/python -m unittest tests.integration         # all tests
+PYTHONPATH=src .venv/bin/python -m unittest tests.integration.IntegrationTests.test_m_tool_listing
 ```
 
-Or via the slash command (runs all tests):
+Or via the slash command (runs all tests, restarts services if needed):
 
 ```
 /test-mcp
@@ -172,30 +162,11 @@ Or via the slash command (runs all tests):
 Expected output:
 
 ```
-Generating test_content/ fixtures...   ← only on first run
-Port:     9090
-Base dir: .../test_content
-...
-MCP server started — PID …, waiting for /mcp...
-ready — HTTP 401
+..........
+----------------------------------------------------------------------
+Ran 9 tests in 42.3s
 
-MCP session (via http://127.0.0.1:8080/cors-proxy)...
-  initialize...
-  session=…
-  list_tools...
-  browser_find (all)...
-  browser_find (types=text)...
-  browser_find (types=image)...
-  browser_find (name=identity.txt)...
-  browser_find (show_problems) — garbage.mp4 and garbage.zip...
-  browser_read identity.txt...
-  browser_read peter_fourth.pdf...
-  browser_read peter_second.jpg (600×400, under MAX_IMAGE_SIDE)...
-  browser_read peter_third.jpg (2000×1400, should be resized to 1280px)...
-  path traversal guard...
-
-  8 tests passed.
-PASS
+OK
 ```
 
 ---
@@ -229,5 +200,7 @@ tool calls.
 - **Vision passthrough**: whether the model sees image content depends on the
   `mmproj` being loaded. The LLM vision tests confirm the model can read text
   from images, but do not verify the WebUI attachment pipeline.
+- **Auth**: the integration tests disable auth (`auth_disabled=True`). Auth
+  behaviour is only tested manually.
 - **Path security edge cases**: `safe_resolve()` boundary conditions — add unit
   tests in `tests/test_fs.py` if edge cases matter.
