@@ -373,7 +373,7 @@ class IntegrationTests(unittest.TestCase):
         t = text_of(content)
         self.assertIn("Peter The Great", t, f"unexpected content: {t!r}")
 
-        answer = ask_about_text(t, "What is the name? Reply with the name only.")
+        answer = ask_about_text(t, "What is the full name? Reply with the full name only.")
         self.assertIn("Peter", answer, f"expected 'Peter' in LLM answer: {answer!r}")
         self.assertIn("Great",  answer, f"expected 'Great' in LLM answer: {answer!r}")
 
