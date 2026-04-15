@@ -2,7 +2,10 @@
 __pycache__/
 *.pyc
 *.pyo
-.idea/
+.idea/*
+!.idea/*.iml
+!.idea/runConfigurations/
+!.idea/runConfigurations/*.xml
 env.local.yaml
 /tmp/
 mcp_token.txt
