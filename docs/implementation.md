@@ -1,34 +1,22 @@
 # MCP Browser — Implementation Strategy
 date: 2026-04-12
-status: planning
+status: Phase 0 + 1 complete · Phase 2 in design
 
 ---
 
 ## Technology choice: Python + `mcp` SDK
 
 Use Python. Rationale:
-- PIL/Pillow available for image resizing (a hard requirement given the file size caveat)
-- `mimetypes` stdlib handles MIME detection without extra deps
-- `mcp` SDK (`pip install mcp`) is the reference implementation — stdio transport is trivial to wire up
-
----
-
-## Project layout
-
-```
-mcp_browser/
-├── server.py          # entry point, tool definitions
-├── fs.py              # filesystem logic (list, read, security checks)
-├── image.py           # resize + base64 encode
-├── config.py          # base_dir, max_image_bytes, allowed extensions
-└── pyproject.toml     # deps: mcp, Pillow
-```
+- PIL/Pillow for image resizing
+- `mimetypes` stdlib + `file(1)` for MIME detection
+- `pypdf` for PDF text extraction
+- `mcp` SDK is the reference implementation
 
 ---
 
 ## Security: path restriction
 
-All operations must resolve to an absolute path and confirm it is under `BASE_DIR`:
+All operations must resolve to an absolute path under `BASE_DIR`:
 
 ```python
 def safe_resolve(path: str, base: Path) -> Path:
@@ -42,148 +30,197 @@ Never accept absolute paths from the LLM directly — always join with `base` fi
 
 ---
 
-## `browser_list_dir` — implementation detail
+## Phase 0 + 1 — COMPLETE
 
-Return a numbered list (per the UX recommendation) with type hints so the model knows what `browser_read_file` will do:
+Full agentic loop green. See `docs/progress.md` for details.
 
-```
-1. [DIR]   photos/
-2. [IMG]   photo.jpg        (1.2 MB)
-3. [IMG]   banner.png       (340 KB)
-4. [TXT]   notes.txt        (4 KB)
-5. [FILE]  data.csv         (88 KB)
-```
-
-Tags: `[DIR]`, `[IMG]` (image/*), `[TXT]` (text/*), `[FILE]` (everything else).
+- `mcp_server_main.py` — `hello_world` tool, bearer-token auth
+- `test_script/test_mcp.py` — true e2e via llama-server CORS proxy
+- `test_script/start_llamacpp.py` / `start_mcp.py` — process management
+- `.claude/skills/` — slash commands for Claude Code
 
 ---
 
-## `browser_read_file` — implementation detail
+## Phase 2 — `mcp_browser` implementation
+
+### Module layout
+
+```
+config.py        CLI args, capability mode, size thresholds
+mime_detect.py   MIME detection: mimetypes stdlib + file(1) fallback
+fs.py            safe_resolve, find_files, FileInfo dataclass
+content.py       read_text, read_image (Pillow downsample), read_pdf (pypdf)
+server.py        browser_find + browser_read MCP tools
+```
+
+### New dependency
+
+`pypdf` — PDF text extraction (pure Python, lightweight).
+Pillow already in `requirements.txt`.
+
+---
+
+### Capability mode
+
+```bash
+mcp_server_main.py                 # default: text + pdf + image
+mcp_server_main.py --text-only     # text + pdf only; images excluded
+```
+
+`--text-only` is the right flag for models loaded without vision (`--mmproj`).
+The MCP server has no way to query model capabilities at runtime — this is a
+deliberate design choice to avoid the server reaching back to the LLM
+infrastructure. See `docs/auth.md` for the traffic flow rationale.
+
+---
+
+### MIME detection
 
 ```python
-MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MB after resize
-
-def read_file(path: str) -> list[dict]:
-    p = safe_resolve(path, BASE_DIR)
-    mime, _ = mimetypes.guess_type(str(p))
-    if mime and mime.startswith("image/"):
-        data = encode_image(p, max_bytes=MAX_IMAGE_BYTES)
-        return [{"type": "image", "data": data, "mimeType": mime}]
-    else:
-        return [{"type": "text", "text": p.read_text(errors="replace")}]
+mime, _ = mimetypes.guess_type(path)
+# returns None for extensionless or unrecognised files — treated as excluded
 ```
 
-Image resize logic (`image.py`): open with Pillow, scale down by 0.7× until
-`len(base64(bytes)) < max_bytes`, then encode. Keep aspect ratio, no upscaling.
+Python stdlib only. Files with no recognised extension are classified as
+unsupported and appear in the problems list.
+
+User-facing categories derived from MIME:
+
+| Category | MIME patterns |
+|----------|--------------|
+| `text` | `text/*`, `application/json`, `application/xml`, `application/pdf`, `application/msword`, `application/vnd.openxmlformats-officedocument.*` |
+| `image` | `image/*` |
+| `all` | both (default) |
+
+`--text-only` mode removes `image` from all lookups.
 
 ---
 
-## Transport: stdio (simplest)
+### `browser_find` tool
 
-llama.cpp WebUI MCP settings accept a `command` array — no HTTP server needed:
+Find files under a directory with filtering and sorting. Returns top 3 results
+as a markdown table. Designed after the `find(1)` philosophy — composable
+criteria, predictable output.
 
-```json
-{
-  "mcpServers": {
-    "browser": {
-      "command": ["python", "/path/to/mcp_browser/server.py"],
-      "env": { "MCP_BROWSER_BASE": "/home/dkv" }
-    }
-  }
-}
+**Parameters:**
+
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `path` | str | `MCP_BROWSER_BASE` | Directory to search |
+| `types` | str | `"all"` | `"text"`, `"image"`, `"all"` |
+| `name` | str | `"*"` | Glob pattern, e.g. `"*.py"`, `"report*"` |
+| `newer_than` | str | — | Max age: `"2h"`, `"3d"`, `"1w"` |
+| `older_than` | str | — | Min age: same format |
+| `min_size` | str | — | e.g. `"10k"`, `"2m"` |
+| `max_size` | str | — | same format |
+| `show_problems` | bool | `false` | Return excluded files instead of results (user replies `0`) |
+
+Sort: always by `mtime` descending (newest first).
+
+**Normal output** (`show_problems=false`):
+
+```
+| # | File | Type | Size | Modified | Note |
+|---|------|------|------|----------|------|
+| 1 | report.pdf | PDF | 340 KB | 2h ago | |
+| 2 | photo.jpg | JPEG | 2.1 MB | 1d ago | ↓ resized to 1280px on load |
+| 3 | notes.txt | text | 12 KB | 3d ago | |
+
+47 files matched · 12 excluded (8 too large, 4 unsupported type)
+Reply 1–3 to load · 0 to inspect excluded files · 4–6 next page (future)
 ```
 
-`BASE_DIR` reads from `MCP_BROWSER_BASE` env var, defaulting to `$HOME`.
+**Problems output** (`show_problems=true`):
 
----
+```
+| # | File | Type | Size | Problem |
+|---|------|------|------|---------|
+| 1 | video.mp4 | video/mp4 | 800 MB | unsupported type |
+| 2 | meeting.m4a | audio/mp4 | 120 MB | unsupported type |
+| 3 | archive.zip | application/zip | 2.1 GB | unsupported type |
 
-## `browser_list_dir` — revised UX: markdown table
-
-Instead of a plain numbered list, return a GFM markdown table. Each image row
-gets a small inline thumbnail (tiny base64 data URI) and a `file://` link so
-the user can click to open the file natively:
-
-```markdown
-| # | Type | Name | Size |
-|---|------|------|------|
-| 1 | ![](data:image/png;base64,<thumbnail>) | [photo.jpg](file:///home/dkv/Downloads/docs/photo.jpg) | 1.2 MB |
-| 2 | 📄 | [notes.txt](file:///home/dkv/Downloads/docs/notes.txt) | 4 KB |
+Showing top 5 of 12 excluded files.
 ```
 
-Thumbnail generation: resize to ~48×48 px with Pillow, encode as JPEG at low
-quality (~40) — keeps the thumbnail under ~1 KB. Non-image rows use a plain
-emoji icon. If the user replies with a row number, the LLM calls
-`browser_read_file` with the corresponding filename.
+**Classification logic:**
+
+A file is *loadable* (appears in normal results) if:
+- Its MIME category matches `types`
+- For images: any size — large images are downsampled on load, never excluded
+- For text/PDF: always loadable — output is truncated to `MAX_OUTPUT_BYTES`
+  with a notice; source file size is not a disqualifier
+
+A file is *excluded* (appears only in problems output) if:
+- MIME is unrecognised or in an unsupported category (e.g. `video/*`, `audio/*`)
+- `--text-only` mode and file is an image
 
 ---
 
-## Clarification needed: enabling MCP server via API / config
+### `browser_read` tool
 
-**Open question**: does llama.cpp expose a REST endpoint or server-startup JSON
-config to register MCP servers programmatically (without the WebUI settings UI)?
+Load a single file into context. The LLM carries the full path from the
+`browser_find` table — no session state needed.
 
-Things to investigate when starting implementation:
-- `GET /props` — check if it returns current MCP server list
-- `POST /props` or similar — check if MCP config can be pushed at runtime
-- llama.cpp `--mcp-config <file>` flag — server-startup JSON that pre-registers
-  MCP servers (likely path: `tools/server/utils/mcp_server_manager.*`)
-- If a startup config file exists, the test harness can write it before launching
-  llama.cpp and avoid the WebUI settings entirely
+**Parameters:**
 
-This is a **blocker for the test loop** — resolve before writing any test scripts.
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `path` | str | required | Full path from `browser_find` result |
+| `max_image_side` | int | `MAX_IMAGE_SIDE` | Override max pixel dimension |
 
----
+**Dispatch by MIME:**
 
-## Overall plan
+| Type | Behaviour |
+|------|-----------|
+| `text/*` | Read bytes, decode, truncate to `MAX_OUTPUT_BYTES` → text token context |
+| `application/pdf` | pypdf text extraction → truncate to `MAX_OUTPUT_BYTES` → text token context. If extraction yields < 100 chars for a file > 10 KB, warn: `"appears to be a scanned PDF with no text layer"` |
+| `image/*` | Pillow open → resize if `max(w,h) > MAX_IMAGE_SIDE` → base64 data URI → **vision encoder** (fixed patch budget, does not consume text-token context) |
+| other | Error: unsupported type |
 
-### Phase 0 — Close the testing loop (FIRST PRIORITY)
+PDF does **not** go through the vision encoder — text extraction only. Scanned
+PDFs (no text layer) return a warning.
 
-**This is the main ingredient.** Everything else depends on being able to drive
-llama.cpp and the MCP server programmatically without a browser.
+For comparison, the llama.cpp WebUI handles user-uploaded PDFs entirely in the
+browser via PDF.js: text extraction by default, or page-by-page canvas rendering
+to PNG data URIs when `pdfAsImage` is enabled and a vision model is active. That
+path is unavailable to MCP tool results — the `pdfAsImage` setting only applies
+to the file-attachment pipeline, not agentic tool responses.
 
-Goals:
-- Start/stop llama.cpp and the MCP server from scripts (or Claude autonomously)
-- Confirm MCP tools are registered — either via a `/props`-style endpoint or by
-  running `mcp dev` against the server process directly
-- Send a chat completion to llama.cpp (`POST /v1/chat/completions`) that triggers
-  a tool call, verify the tool result comes back
-
-Approach:
-- Write a small `scripts/test_hello.py` that exercises a trivial MCP server
-  (`hello_world` tool returning `"hello"`) end-to-end through the llama.cpp API
-- No WebUI interaction — pure HTTP. If it works via API it works in the WebUI.
-- The MCP server at this stage: single file, no deps beyond `mcp` SDK
-
-Deliverable: a passing `test_hello.py` that can be re-run after any change.
-
-### Phase 1 — Commit foundation
-
-Once the test loop is green:
-- Commit the trivial MCP server + test scripts as a clean baseline
-- This is the reusable scaffold for all future MCP servers
-
-### Phase 2 — `mcp_browser` implementation
-
-- `browser_list_dir`: markdown table with inline thumbnails + `file://` links
-- `browser_read_file`: image → MCP image content block; text → text block
-- User selects by number → LLM calls read tool → image renders inline in WebUI
-- Iterate against the test loop scripts until both tools behave correctly
+Image resize: scale uniformly so the longer side equals `MAX_IMAGE_SIDE`.
+Aspect ratio preserved, no upscaling.
 
 ---
 
-## Build order
+### Thresholds (defaults, all overridable via CLI)
 
-1. **Resolve MCP-via-API question** — find the config/endpoint mechanism
-2. `scripts/start_llamacpp.sh` + `scripts/start_mcp.sh` — process management
-3. `scripts/test_hello.py` — trivial end-to-end test against `hello_world` tool
-4. Green test loop → git commit (foundation)
-5. `config.py` + `fs.py` (path safety, listing)
-6. `image.py` (Pillow thumbnail + full-size resize + encode)
-7. `server.py` — `browser_list_dir` with markdown table output
-8. `server.py` — add `browser_read_file`
-9. Extend `test_hello.py` (or new script) to exercise both browser tools
-10. Tune image sizes; verify inline rendering in WebUI as final check
+| Constant | Default | Applies to | Description |
+|----------|---------|------------|-------------|
+| `MAX_OUTPUT_BYTES` | 32 KB | text, PDF | Max *extracted text* sent to the LLM. Source file size is irrelevant — a 50 MB scanned PDF may extract to nothing; a 500 KB paper may extract to 200 KB. Truncate with notice: `(truncated at 32 KB — page 6 of 112)` |
+| `MAX_IMAGE_SIDE` | 1280 px | image | Max pixel dimension before encoding. Images don't consume text-token context — vision models process pixels through a fixed-budget encoder regardless of file size. Resize is for transfer speed and prefill latency, not context limits. Aspect ratio preserved, no upscaling |
+| `TOP_N` | 3 | find | Results shown in normal output |
+| `BAD_N` | 5 | find | Results shown in problems output |
+
+`MAX_PDF_PAGES` is intentionally absent — page count is a poor proxy for text
+volume. Extract all pages, then truncate the text output to `MAX_OUTPUT_BYTES`.
 
 ---
 
-*We'll proceed from the actual project folder in PyCharm.*
+### Build order
+
+1. `mime_detect.py` — `detect_mime(path)`, `mime_category(mime, mode)`
+2. `fs.py` — `safe_resolve`, `FileInfo` dataclass, `find_files`
+3. `content.py` — `read_text`, `read_pdf`, `read_image`
+4. `config.py` — CLI args, threshold constants, `CapabilityMode` enum
+5. `server.py` — `browser_find` tool
+6. `server.py` — `browser_read` tool
+7. Extend `test_mcp.py` (or new `test_browser.py`) to exercise both tools
+8. Manual WebUI test: images render inline, PDF text extracts cleanly
+
+---
+
+### What is out of scope for Phase 2
+
+- Word / Excel / ODT extraction (shown as unsupported in problems)
+- Recursive symlink traversal
+- Pagination beyond top-3 / top-5
+- OAuth / cloud storage (Google Drive, GitHub) — requires upstream WebUI work

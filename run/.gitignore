@@ -1,0 +1,5 @@
+# Ignore all runtime files — PIDs, logs, temp configs.
+# README.md and this .gitignore are the only committed files here.
+*
+!.gitignore
+!README.md
