@@ -53,7 +53,7 @@ Static bearer-token auth for the MCP endpoint. Auth is **on by default**.
 
 ## How it works
 
-- On first start, `mcp_server_main.py` generates a random UUID and writes it to
+- On first start, `dkv.mcp` generates a random UUID and writes it to
   `mcp_token.txt` (gitignored) if the file doesn't exist.
 - Every request to `/mcp` must carry `Authorization: Bearer <token>`
   or the server returns 401.
@@ -61,33 +61,43 @@ Static bearer-token auth for the MCP endpoint. Auth is **on by default**.
   `run/webui_config.json` as a `headers` field so the llama.cpp WebUI forwards it
   automatically.
 
-## CLI interface (`mcp_server_main.py`)
+## CLI interface (`python -m dkv.mcp`)
 
 ```
-usage: mcp_server_main.py [--port PORT] [--log FILE] [--token-file FILE]
-                           [--DANGER-disable-auth]
+usage: python -m dkv.mcp [--host HOST] [--port PORT] [--log FILE]
+                          [--token-file FILE] [--base-dir DIR]
+                          [--text-only] [--DANGER-disable-auth]
 
+  --host HOST          bind address (default: 127.0.0.1)
   --port PORT          listen port (default: 9090)
-  --log FILE           Append structured logs to FILE (default: stderr only)
-  --token-file FILE    File containing the bearer token (default: mcp_token.txt)
-  --DANGER-disable-auth  Start without auth — any caller can invoke tools
+  --log FILE           append structured logs to FILE (default: stderr only)
+  --token-file FILE    file containing the bearer token (default: mcp_token.txt)
+  --base-dir DIR       root directory exposed to browser tools (default: $MCP_BROWSER_BASE or $HOME)
+  --text-only          exclude images; serve text and PDF only
+  --DANGER-disable-auth  start without auth — any caller can invoke tools
+```
+
+Run from repo root with `PYTHONPATH=src`:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m dkv.mcp --base-dir /path/to/docs
 ```
 
 ## `test_script/start_mcp.py`
 
 ```
-test_script/start_mcp.py [hello|browser] [--DANGER-disable-auth]
+test_script/start_mcp.py [--remote] [--DANGER-disable-auth]
 ```
 
-Passes `--port`, `--log`, `--token-file` to the server. Any extra flags
-(e.g. `--DANGER-disable-auth`) are forwarded verbatim.
+Passes `--port`, `--log`, `--token-file` to the server. Reads `MCP_BROWSER_BASE`
+and `MCP_TEXT_ONLY` from the environment.
 
 ## Disabling auth
 
 ```bash
-test_script/start_mcp.py hello --DANGER-disable-auth
+test_script/start_mcp.py --DANGER-disable-auth
 # or directly:
-.venv/bin/python mcp_server_main.py --DANGER-disable-auth
+PYTHONPATH=src .venv/bin/python -m dkv.mcp --DANGER-disable-auth
 ```
 
 The server logs a prominent warning and accepts unauthenticated connections.
@@ -96,8 +106,8 @@ The server logs a prominent warning and accepts unauthenticated connections.
 
 | File | Role |
 |------|------|
-| `mcp_server_main.py` | `StaticTokenVerifier` implements `mcp.server.auth.provider.TokenVerifier`; wired into FastMCP via `token_verifier=` + `auth=AuthSettings(...)`; generates token file if absent |
-| `test_script/start_mcp.py` | Passes `--port/--log/--token-file` CLI args; forwards extra flags |
+| `src/dkv/mcp/__main__.py` | `_StaticVerifier` implements `mcp.server.auth.provider.TokenVerifier`; wired into FastMCP via `token_verifier=` + `auth=AuthSettings(...)`; generates token file if absent |
+| `test_script/start_mcp.py` | Passes `--port/--log/--token-file` CLI args; sets `PYTHONPATH=src` |
 | `test_script/start_llamacpp.py` | Reads `mcp_token.txt` and writes `headers: {"Authorization": "Bearer …"}` into `run/webui_config.json` |
 | `test_script/test_mcp.py` | Reads `mcp_token.txt` and passes `Authorization` header through the CORS proxy |
 

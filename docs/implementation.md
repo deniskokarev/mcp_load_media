@@ -34,7 +34,7 @@ Never accept absolute paths from the LLM directly — always join with `base` fi
 
 Full agentic loop green. See `docs/progress.md` for details.
 
-- `mcp_server_main.py` — `hello_world` tool, bearer-token auth
+- `src/dkv/mcp/` — MCP server package (`browser_find` + `browser_read` tools, bearer-token auth)
 - `test_script/test_mcp.py` — true e2e via llama-server CORS proxy
 - `test_script/start_llamacpp.py` / `start_mcp.py` — process management
 - `.claude/skills/` — slash commands for Claude Code
@@ -46,25 +46,33 @@ Full agentic loop green. See `docs/progress.md` for details.
 ### Module layout
 
 ```
-config.py        CLI args, capability mode, size thresholds
-mime_detect.py   MIME detection: mimetypes stdlib + file(1) fallback
-fs.py            safe_resolve, find_files, FileInfo dataclass
-content.py       read_text, read_image (Pillow downsample), read_pdf (pypdf)
-server.py        browser_find + browser_read MCP tools
+src/dkv/mcp/
+  __main__.py    entry point + browser_find / browser_read MCP tools
+  config.py      CLI args, size thresholds, build_parser()
+  mime_detect.py MIME detection via stdlib mimetypes
+  fs.py          safe_resolve, find_files, FileInfo dataclass
+  content.py     read_text, read_image (Pillow), read_pdf (pypdf)
 ```
 
-### New dependency
+Run from repo root:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m dkv.mcp [--base-dir DIR] [--text-only] ...
+```
+
+### Dependencies
 
 `pypdf` — PDF text extraction (pure Python, lightweight).
-Pillow already in `requirements.txt`.
+`Pillow` — image resizing before encoding.
+Both in `requirements.txt`.
 
 ---
 
 ### Capability mode
 
 ```bash
-mcp_server_main.py                 # default: text + pdf + image
-mcp_server_main.py --text-only     # text + pdf only; images excluded
+python -m dkv.mcp                 # default: text + pdf + image
+python -m dkv.mcp --text-only     # text + pdf only; images excluded
 ```
 
 `--text-only` is the right flag for models loaded without vision (`--mmproj`).
@@ -205,15 +213,15 @@ volume. Extract all pages, then truncate the text output to `MAX_OUTPUT_BYTES`.
 
 ---
 
-### Build order
+### Build order (completed)
 
-1. `mime_detect.py` — `detect_mime(path)`, `mime_category(mime, mode)`
+1. `mime_detect.py` — `detect_mime(path)`, `mime_category(mime)`
 2. `fs.py` — `safe_resolve`, `FileInfo` dataclass, `find_files`
 3. `content.py` — `read_text`, `read_pdf`, `read_image`
-4. `config.py` — CLI args, threshold constants, `CapabilityMode` enum
-5. `server.py` — `browser_find` tool
-6. `server.py` — `browser_read` tool
-7. Extend `test_mcp.py` (or new `test_browser.py`) to exercise both tools
+4. `config.py` — CLI args, threshold constants
+5. `__main__.py` — `browser_find` tool
+6. `__main__.py` — `browser_read` tool
+7. `test_script/test_mcp.py` — e2e browser tool tests via CORS proxy
 8. Manual WebUI test: images render inline, PDF text extracts cleanly
 
 ---

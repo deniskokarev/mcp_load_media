@@ -21,28 +21,28 @@ description: Run the MCP end-to-end test. Checks if llama-server and MCP server 
 
 3. **Run the test**:
    ```bash
-   .venv/bin/python test_script/test_mcp.py [--mcp-port PORT] [--llama-url URL] [--token-file FILE]
+   .venv/bin/python test_script/test_mcp.py [--mcp-port PORT] [--llama-url URL] [--base-dir DIR]
    ```
-   The test manages MCP server lifecycle itself if it isn't already running.
+   The test starts a fresh `dkv.mcp` instance on `--mcp-port` (default 9091).
 
 4. **Interpret result**
    - `PASS` → report the assertions that passed:
-     - `finish_reason: tool_calls` — model issued a structured call
-     - `tool result: 'hello from mcp'` — MCP server was actually invoked via proxy
-     - log entry confirmed — structured entry written to `run/mcp.log`
+     - `browser_find` returned a markdown table
+     - `browser_read` returned text/image/PDF content
+     - path traversal was rejected
+     - model answered "Peter The Great" from `identity.txt`
    - `FAIL` → show the error and tail `run/mcp.log`. Diagnose:
      - `/cors-proxy not found` → llama-server started without `--webui-mcp-proxy`
        (restart via `/start-llamacpp`)
-     - `finish_reason: stop` → wrong model or missing `--jinja`
-     - MCP server didn't start → port already in use
-     - log entry missing → server ran but logging broke
+     - `dkv.mcp did not start` → import error or port already in use; check log
+     - traversal not rejected → `safe_resolve` broken
 
 ## How the test works
 
 `test_mcp.py` is a **true E2E test**: all traffic from the test script goes to
 `:8080`. MCP calls (initialize, list_tools, call_tool) go through the
-llama-server CORS proxy at `/cors-proxy?url=http://127.0.0.1:9090/mcp`.
-llama-server makes the actual TCP connection to `:9090`.
+llama-server CORS proxy at `/cors-proxy?url=http://127.0.0.1:9091/mcp`.
+llama-server makes the actual TCP connection to `:9091`.
 
 This mirrors exactly what the WebUI JavaScript does.
 

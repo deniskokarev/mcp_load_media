@@ -158,15 +158,256 @@ return JSON. The session ID must be passed in subsequent requests.
 
 ---
 
-## Next session: Phase 2
+---
 
-**Pick up here:**
+## 2026-04-12 — Phase 2 design complete; Qwen3VL-8B confirmed
 
-1. [ ] Implement `config.py` — BASE_DIR from MCP_BROWSER_BASE env, MAX_IMAGE_BYTES
-2. [ ] Implement `fs.py` — safe_resolve, list_dir (returns markdown table)
-3. [ ] Implement `image.py` — Pillow resize + base64 encode (thumbnail + full)
-4. [ ] Implement `server.py` — browser_list_dir + browser_read_file tools
-5. [ ] Extend test_e2e.py (or new test_browser.py) to exercise browser tools
-       using McpSession (already in test_e2e.py — reuse directly)
-6. [ ] Manual WebUI test: open http://127.0.0.1:8080, verify browser tools appear
-       and images render inline
+### What was done
+
+- Full Phase 2 spec written in `docs/implementation.md` — see that file for all
+  detail. Summary of key decisions:
+
+  **Tools**: `browser_find` + `browser_read` (replaces old list_dir/read_file).
+  `browser_find` is a `find(1)`-inspired search with composable criteria.
+
+  **UX numbering**: 1–3 load file, 0 shows excluded files, 4–6 reserved for
+  future pagination.
+
+  **MIME detection**: Python `mimetypes` stdlib only — no `file(1)` subprocess.
+  Files with unrecognised extension → excluded (problems list).
+
+  **Capability mode**: `--text-only` flag excludes images. Default: text + pdf +
+  image. MCP server never queries the LLM for capability — deliberate design.
+
+  **Size limits**: `MAX_OUTPUT_BYTES=32KB` caps *extracted text output* (not
+  source size) for text and PDF. Images are never excluded by size — only by
+  unsupported type or `--text-only`. `MAX_IMAGE_SIDE=1280` is for transfer
+  speed, not context (vision encoder has fixed patch budget).
+
+  **PDF**: text extraction only via `pypdf`. Scanned PDFs get a warning.
+  PDF-as-image path exists in the WebUI attachment pipeline but not for MCP
+  tool results.
+
+  **New dep**: `pypdf`. Pillow already present.
+
+- **Qwen3VL-8B-Instruct confirmed**: vision + tool calling both green.
+  `test_mcp.py` PASS with `vision: true`. Loads in ~25s.
+  Set as `chat_tools_vision` in `env.yaml`.
+
+- Created `browser` branch for Phase 2 implementation.
+
+### Test content
+
+`mcp_content/` → symlink to `~/Downloads/docs` (= `env.yaml` `mcp.doc_root`).
+Contains: JPEG/PNG/WebP images, `hello.txt`. Use for all browser tool tests.
+
+---
+
+---
+
+## 2026-04-12 — Phase 2 implementation complete
+
+### What was built
+
+- `mime_detect.py` — `detect_mime(path)` (stdlib mimetypes + extras for .webp/.yaml/.toml),
+  `mime_category(mime)` → `'text' | 'image' | 'unsupported'`
+- `fs.py` — `safe_resolve` (path traversal guard), `FileInfo` dataclass, `find_files`
+  (recursive walk with name glob, time/size filters, loadable/excluded split)
+- `content.py` — `read_text` (UTF-8/latin-1 decode + truncate), `read_pdf` (pypdf, scanned
+  PDF warning), `read_image` (Pillow resize + FastMCP `Image` return)
+- `config.py` — shared `build_parser()` with `--base-dir`, `--text-only`, thresholds
+- `server.py` — `browser_find` + `browser_read` MCP tools. Uses `FastMCP.Image`
+  for image returns (annotated `Any` since `str | Image` breaks Pydantic schema gen).
+- `test_script/test_browser.py` — direct MCP test (no llama-server required).
+  Tests: list_tools, browser_find (all/text/image/glob/show_problems),
+  browser_read (text, image, PDF, traversal guard). **Green.**
+- `test_script/start_mcp.py` — updated to pass `--base-dir` (from `MCP_BROWSER_BASE`)
+  and `--text-only` (from `MCP_TEXT_ONLY`) in browser mode.
+- `pypdf` installed in `.venv`.
+
+### Key findings
+
+**FastMCP `str | Image` return annotation fails**: Pydantic can't generate a schema
+for `Image` in a union. Fix: annotate `browser_read` as `-> Any`. FastMCP's
+`_convert_to_content()` handles `Image` instances correctly at runtime regardless.
+
+**FastMCP `Image` constructor**: `Image(data=bytes, format="jpeg")` — format is the
+extension string (lowercase), not MIME type. It computes `mimeType` as `image/{format}`.
+
+**`show_problems` with no excluded files**: returns `"No excluded files."` — mcp_content
+has no unsupported-type files currently (all are images/text/PDF).
+
+### Test command
+
+```bash
+.venv/bin/python test_script/test_browser.py
+# uses port 9091, base_dir=mcp_content/
+```
+
+---
+
+---
+
+## 2026-04-12 — Restructure to src/dkv/mcp package
+
+### What was done
+
+- Moved all browser modules into `src/dkv/mcp/` Python package:
+  - `__main__.py` (entry point, was `server.py` + `mcp_server_main.py`)
+  - `config.py`, `mime_detect.py`, `fs.py`, `content.py`
+  - Internal imports made relative (`from .mime_detect import …` etc.)
+- Run command: `PYTHONPATH=src python -m dkv.mcp [flags]`
+- Removed root-level `server.py`, `mcp_server_main.py`, `config.py`,
+  `content.py`, `fs.py`, `mime_detect.py`.
+- `test_script/test_browser.py` → `test_script/test_mcp.py` (git mv after
+  removing old hello_world test).
+- `test_script/start_mcp.py` — simplified to one mode, invokes `-m dkv.mcp`
+  with `PYTHONPATH=src`.
+- `requirements.txt` — added `pypdf>=4.0.0`.
+- Updated: `docs/testing.md`, `docs/auth.md`, `docs/implementation.md`,
+  `.claude/skills/start-mcp/SKILL.md`, `.claude/skills/test-mcp/SKILL.md`.
+- All tests green after restructure.
+
+### Test command
+
+```bash
+.venv/bin/python test_script/test_mcp.py
+```
+
+---
+
+---
+
+## 2026-04-12 — WebUI image display investigation (fileserve branch, rolled back)
+
+### What was attempted
+
+Explored three approaches to make images visible in the llama.cpp WebUI result pane
+after a `browser_find` call. All failed for the same root cause.
+
+**Approach 1 — HMAC-signed `/files/` endpoint**
+Added `@mcp.custom_route("/files/{sig}/{path:path}")` to serve files unauthenticated
+but protected by HMAC-SHA256 signed URLs (hour-bucket time-boxing, 1–2 hr validity).
+Added a "Link" column to the `browser_find` table pointing to these URLs.
+**Result**: URLs are visible in the raw result pane and *do* open images when clicked
+directly (HTTP 200 confirmed in logs). However the model strips URLs from its reply —
+trained not to reproduce URLs it didn't generate. So the clickable link never appears
+in the rendered chat.
+
+**Approach 2 — Fenced code block output**
+Wrapped `browser_find` output in ` ``` ` hoping the model would echo it verbatim.
+**Result**: Model did not echo the code block — it still summarised the content in its
+own words, stripping the URLs.
+
+**Approach 3 — Inline thumbnails as `ImageContent` blocks**
+`browser_find` returned `[str, Image, Image, ...]` (text listing + 256px thumbnails).
+FastMCP's `_convert_to_content` supports mixed lists (line 522 of `func_metadata.py`).
+**Result**: llama-server rejected the response with `"Upstream LLM error: Failed to
+load image or audio file"`. llama-server does not support `ImageContent` blocks in
+tool *results* — only in user/system messages.
+
+### Root cause
+
+The llama.cpp WebUI renders tool call results as a monospace text block — no markdown,
+no images, no clickable links. The model's reply text *does* render markdown, but the
+model strips URLs and does not echo code blocks verbatim. There is no path from a tool
+result to a rendered image in the WebUI chat with the current llama-server version.
+
+### What was kept
+
+Nothing. The branch was rolled back to `browser` and deleted.
+
+### Cautionary notes for future attempts
+
+- **`ImageContent` in tool results is not supported by llama-server.** Only works in
+  user/assistant messages. Do not try returning `Image` objects from `browser_find`.
+- **Model strips bare URLs from tool results.** Any URL placed in the text output of
+  a tool will not appear in the model's reply.
+- **Fenced code blocks are not echoed verbatim.** The model summarises and reformats.
+- **The `/files/` HMAC endpoint does work** for direct access (browser tab, curl).
+  If a future llama-server version exposes tool result links as clickable anchors, the
+  signed-URL approach is the right one to revisit. See the `fileserve` branch commit
+  `791b2be` for the implementation.
+
+---
+
+## Next session: Manual WebUI test
+
+**Pick up here**:
+
+1. [ ] Start llama-server + MCP browser server:
+   ```bash
+   LLAMA_MODEL=~/shared/models/Qwen3VL-8B-Instruct-Q8_0.gguf \
+   LLAMA_MMPROJ=~/shared/models/mmproj-Qwen3VL-8B-Instruct-F16.gguf \
+   .venv/bin/python test_script/start_llamacpp.py --mcp-url http://127.0.0.1:9090/mcp
+
+   MCP_BROWSER_BASE=mcp_content .venv/bin/python test_script/start_mcp.py browser
+   ```
+2. [ ] Open WebUI, verify `browser_find` + `browser_read` appear as tools
+3. [ ] Test: ask model to list files, then read an image — verify it renders inline
+4. [ ] Test: ask model to read the PDF — verify text extraction appears
+5. [ ] Optionally add an unsupported file type (e.g. `.mp4`) to test `show_problems`
+
+---
+
+## 2026-04-12 — WebUI manual test: full loop confirmed working
+
+### What was verified
+
+- `browser_find types=image` → model lists files with names/sizes/types in reply ✓
+- User picks number → model calls `browser_read` → image renders inline in WebUI ✓
+- Full loop: find → pick → read → display, end-to-end in llama.cpp WebUI
+
+### Key findings
+
+**mmproj is required**: llama-server must be started with `--mmproj` for image tool
+results to work. Without it, `browser_read` on an image returns `ImageContent` which
+llama-server rejects with "Failed to load image or audio file".
+
+**Model needs instruction to list files**: Without explicit guidance in the tool
+docstring, the model summarises ("3 files found, which?") rather than listing names.
+Fix: added "Always repeat the file list in your reply" to `browser_find` docstring.
+
+**Image renders inline**: After `browser_read` returns an `ImageContent` block, the
+WebUI displays it inline below the result box — no extra steps needed.
+
+### Working llama-server command
+
+```
+llama-server \
+  -m ~/shared/models/Qwen3VL-8B-Instruct-Q8_0.gguf \
+  --mmproj ~/shared/models/mmproj-Qwen3VL-8B-Instruct-F16.gguf \
+  --jinja --webui-mcp-proxy --host 0.0.0.0 --port 8080
+```
+
+---
+
+## 2026-04-12 — WebP conversion fix + session wrap-up
+
+### What was fixed
+
+**WebP (and GIF) → JPEG conversion in `browser_read`**: llama-server only accepts
+`image/jpeg` and `image/png` in tool result `ImageContent` blocks. Returning WebP
+caused "Upstream LLM error: Failed to load image or audio file". Fix in `content.py`:
+always output JPEG for non-PNG formats, stripping RGBA alpha channel as needed.
+
+### Current state
+
+- Phase 2 fully working end-to-end in the WebUI
+- `browser_find` lists files, model echoes the list, user picks a number
+- `browser_read` loads text/PDF/image; image renders inline in WebUI
+- WebP, GIF, etc. auto-converted to JPEG for llama-server compatibility
+- All e2e tests green (run with `--no-proxy` for quick check, full proxy+vision needs llama-server with `--mmproj`)
+
+### Branch state
+
+- `browser` — active development branch, all Phase 2 work
+- `dead_end_images_and_links` — rolled-back attempt to show images in browser_find listing via HMAC signed URLs + inline thumbnails (see notes in progress log above)
+- `main` — Phase 0 only (hello-world MCP)
+
+### Pick up here next session
+
+1. [ ] Consider Phase 3 features (pagination, subdirectory navigation, search filters UI)
+2. [ ] Consider merging `browser` → `main` if Phase 2 is considered stable
+3. [ ] Add a WebP fixture to `test_content/` and e2e test for format conversion
+4. [ ] Optionally limit context size (`-c`) when starting with Qwen3VL-8B to save VRAM
