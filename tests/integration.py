@@ -162,6 +162,12 @@ class McpSession:
         except Exception:  # fire-and-forget notification; server may not reply
             pass
 
+    def close(self) -> None:
+        # The MCP streamable-http spec allows DELETE to terminate a session,
+        # but FastMCP (json_response=True) does not implement it, so there is
+        # nothing to send here.
+        pass
+
     def list_tools(self) -> list[dict]:
         body = {"jsonrpc": "2.0", "id": self._id(), "method": "tools/list", "params": {}}
         result, _ = mcp_post(body, self.session_id, token=self._token)
@@ -202,11 +208,14 @@ def assert_has_image(content: list[dict], label: str) -> dict:
 
 
 def ask_llm(messages: list[dict], max_tokens: int = 48) -> str:
-    r = httpx.post(
-        f"{LLAMA_URL}/v1/chat/completions",
-        json={"messages": messages, "temperature": 0, "max_tokens": max_tokens},
-        timeout=120,
-    )
+    try:
+        r = httpx.post(
+            f"{LLAMA_URL}/v1/chat/completions",
+            json={"messages": messages, "temperature": 0, "max_tokens": max_tokens},
+            timeout=120,
+        )
+    except (httpx.ConnectError, httpx.RemoteProtocolError) as e:
+        raise RuntimeError(f"llama-server unreachable: {e}\n{_llamacpp_log_tail()}") from e
     r.raise_for_status()
     msg = r.json()["choices"][0]["message"]
     return msg.get("content") or msg.get("reasoning_content") or ""
@@ -271,12 +280,11 @@ class IntegrationTests(unittest.TestCase):
         except SystemExit as e:
             raise unittest.SkipTest(f"llama-server unavailable: {e}") from None
 
-        # 3. Start MCP server in a thread with a fresh random token (no file I/O needed)
-        cls._token = str(uuid.uuid4())
-
+        # 3. Start MCP server in a thread with a fresh random token
         from dkv.mcp import build_mcp
         from dkv.mcp import config as _cfg
 
+        cls._token = str(uuid.uuid4())
         mcp = build_mcp(
             host="127.0.0.1",
             port=MCP_PORT,
@@ -294,18 +302,21 @@ class IntegrationTests(unittest.TestCase):
 
         if not wait_for_http(MCP_URL, timeout=10.0):
             cls._mcp_server.should_exit = True
-            cls._mcp_thread.join(timeout=3)
+            cls._mcp_thread.join(timeout=5)
             raise RuntimeError("MCP server did not start within 10 s")
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._mcp_server.should_exit = True
-        cls._mcp_thread.join(timeout=5)
+        cls._mcp_thread.join(timeout=10)
         _llamacpp.do_stop()
 
     def setUp(self) -> None:
         self.session = McpSession(token=self._token)
         self.session.initialize()
+
+    def tearDown(self) -> None:
+        self.session.close()
 
     # -----------------------------------------------------------------------
     # m_ tests — MCP only (client → MCP → client)
