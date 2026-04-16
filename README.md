@@ -1,8 +1,10 @@
 # mcp_browser
 
-An MCP server example that wires [llama.cpp](https://github.com/ggerganov/llama.cpp) to Model Context Protocol (MCP) tools over Streamable HTTP, with static bearer-token authentication enabled by default.
+An MCP server that lets an LLM search and load files from a local folder on demand. The model can find text documents, PDFs, and images by name or filter, then load their contents directly into the conversation context — including images rendered inline. Designed for use with [llama.cpp](https://github.com/ggerganov/llama.cpp) but works with any MCP-compatible client.
 
-Phase 0 — the `hello_world` pipeline — is complete and green. Phase 2 adds filesystem-browsing tools (`browser_list_dir`, `browser_read_file`) that let the model list directories and render images inline in the llama.cpp WebUI.
+Exposes two tools over Streamable HTTP with bearer-token authentication:
+- **`browser_find`** — search a directory by type, name pattern, age, or size
+- **`browser_read`** — load a file into context (text, PDF, or image)
 
 ---
 
@@ -41,7 +43,12 @@ Set `server.exe`, `models.dir`, and `models.chat_tools` for your machine. The re
 ### 3. Start llama-server
 
 ```bash
-LLAMA_MODEL=~/shared/models/Qwen_3_4b-Q8_0.gguf test_script/start_llamacpp.py
+llama-server \
+  --ctx-size $((128*1024)) \
+  -m ~/shared/models/Qwen3VL-8B-Instruct-Q8_0.gguf \
+  --mmproj ~/shared/models/mmproj-Qwen3VL-8B-Instruct-F16.gguf \
+  --jinja --webui-mcp-proxy \
+  --host 0.0.0.0 --port 8080
 ```
 
 Starts llama-server with `--jinja --webui-mcp-proxy --webui-config-file`, writing the MCP token into `run/webui_config.json`.
