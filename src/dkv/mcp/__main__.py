@@ -146,6 +146,17 @@ def build_mcp(
         auth=auth_settings,
         token_verifier=verifier,
         transport_security=None,
+        # ----------------------------------------------------------------
+        # json_response=True switches FastMCP from SSE to plain JSON
+        # responses. The SSE path (default) has a bug: sse_stream_reader is
+        # created as a local in _handle_post_request and passed to
+        # EventSourceResponse, which never calls aclose() on it. Every POST
+        # request leaks one MemoryObjectReceiveStream, causing a flood of
+        # ResourceWarning: Unclosed <MemoryObjectReceiveStream> from anyio's
+        # __del__. JSON mode avoids that code path entirely.
+        # See docs/fastmcp_memory_leak.md for the full analysis.
+        # ----------------------------------------------------------------
+        json_response=True,
     )
 
     logger.info("base_dir=%s  text_only=%s  max_output=%d  max_side=%d",
