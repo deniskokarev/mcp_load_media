@@ -98,6 +98,16 @@ def _parse_response(r: httpx.Response) -> tuple[dict, dict]:
     return r.json(), dict(r.headers)
 
 
+def _llamacpp_log_tail(n: int = 15) -> str:
+    """Return the last n lines of the llama-server log as a diagnostic string."""
+    log_file = RUN_DIR / "llamacpp.log"
+    if not log_file.exists():
+        return "(no llamacpp.log found)"
+    lines = log_file.read_text().splitlines()
+    tail = "\n".join(lines[-n:])
+    return f"llama-server log tail:\n{tail}"
+
+
 def mcp_post(body: dict, session_id: str | None = None, token: str | None = None) -> tuple[dict, dict]:
     headers = {
         "Content-Type": "application/json",
@@ -108,13 +118,16 @@ def mcp_post(body: dict, session_id: str | None = None, token: str | None = None
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    r = httpx.post(
-        f"{LLAMA_URL}/cors-proxy",
-        params={"url": MCP_URL},
-        headers=headers,
-        content=json.dumps(body),
-        timeout=30,
-    )
+    try:
+        r = httpx.post(
+            f"{LLAMA_URL}/cors-proxy",
+            params={"url": MCP_URL},
+            headers=headers,
+            content=json.dumps(body),
+            timeout=30,
+        )
+    except (httpx.ConnectError, httpx.RemoteProtocolError) as e:
+        raise RuntimeError(f"llama-server unreachable: {e}\n{_llamacpp_log_tail()}") from e
     return _parse_response(r)
 
 
@@ -239,8 +252,7 @@ class IntegrationTests(unittest.TestCase):
     """
     Deep integration tests: llama-server + in-thread MCP server + generated fixtures.
 
-    All tests share a single setUpClass / tearDownClass lifecycle; each test
-    gets a fresh McpSession in setUp.
+    Both servers are shared across all tests; each test gets a fresh McpSession.
     """
     _mcp_server: uvicorn.Server
     _mcp_thread: threading.Thread
