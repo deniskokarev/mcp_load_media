@@ -19,6 +19,8 @@ LOG_FILE     = RUN_DIR / "llamacpp.log"
 
 DEFAULT_ENV  = str(PROJECT_ROOT / "env.yaml")
 
+_proc: subprocess.Popen | None = None  # kept alive to suppress ResourceWarning on GC
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -41,10 +43,14 @@ def _load(env_file: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def do_stop() -> None:
+    global _proc
     if not PID_FILE.exists():
         print("No PID file — nothing to stop.")
         return
     kill_tracked(PID_FILE, "llama-server")
+    if _proc is not None:
+        _proc.wait(timeout=5)
+        _proc = None
     print("Stopped.")
 
 
@@ -83,6 +89,8 @@ def do_start(env_file: str = DEFAULT_ENV) -> None:
     with open(LOG_FILE, "w") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=log)
 
+    global _proc
+    _proc = proc
     PID_FILE.write_text(str(proc.pid))
     print(f"llama-server started — PID {proc.pid}, waiting for /health...")
 
